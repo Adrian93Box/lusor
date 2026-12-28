@@ -12,6 +12,7 @@ import type {
   InteractTransport,
 } from "@lusor/local/interact-engine";
 import type { DeviceDetails } from "@lusor/local/device-driver";
+import { iosKeyboardGuard } from "@lusor/local/keyboard-rect";
 import { hasValidFrame, shownOn, type DeviceElement } from "../device-tools.js";
 import type { Captured, ScreenReader, ScreenView } from "../../screen-reader.js";
 import { deviceLockStateFromDetails } from "../../screen-guard.js";
@@ -360,6 +361,10 @@ export function createIosReadHold(deps: {
   };
 }
 
+/**
+ * Register iOS tools, transport, and read-back.
+ * @param mobile Active mobile session context.
+ */
 export function registerIos(mobile: MobileSession): void {
   const {
     config, driver, typedSecretValues, redactSecretsFromString, deviceClock, ensureScrubRegistryComplete,
@@ -397,9 +402,17 @@ export function registerIos(mobile: MobileSession): void {
     let iosLastTree = "";
     let iosLastAreas: IosScrollAreas | undefined;
     let iosLastTap: { x: number; y: number; before: ScreenView["reads"] } | undefined;
+    let iosLastKeyboardVisible: boolean | null = null;
+    let iosLastTreeMutationSeq = -1;
     let iosScreenBounds = { width: 430, height: 932 };
     let iosBoundsRead = false;
     const iosKnownBounds = (): { width: number; height: number } => (iosBoundsRead ? iosScreenBounds : { width: 0, height: 0 });
+
+    /** Clear cached iOS keyboard visibility state. */
+    function resetIosKeyboardState(): void {
+      iosLastKeyboardVisible = null;
+      iosLastTreeMutationSeq = -1;
+    }
 
     function parseJsonString(value: unknown): unknown {
       if (typeof value !== "string") return value;
@@ -482,6 +495,15 @@ export function registerIos(mobile: MobileSession): void {
       );
     }
 
+    /**
+     * Capture and index the live iOS UI state tree.
+     * @param signal Optional abort signal.
+     * @param full Request the unfiltered full tree.
+     * @param requireTree Fail when the tree is blank.
+     * @param trees Request both actionable and full trees.
+     * @param ocrFallback Enrich chrome-only trees with OCR.
+     * @returns Structured iOS UI state capture result.
+     */
     async function captureIosUiState(signal?: AbortSignal, full = false, requireTree = false, trees = false, ocrFallback = true): Promise<IosStateResult> {
       if (signal?.aborted) {
         return { ok: false, text: "phone_snapshot failed: aborted", details: { error: true, error_message: "aborted" } };
@@ -501,6 +523,7 @@ export function registerIos(mobile: MobileSession): void {
         iosOcrFallbackEls = [];
         iosLastTree = "";
         iosLastAreas = undefined;
+        resetIosKeyboardState();
         return { ok: false, text: scrubHoldError, details: { error: true, error_message: scrubHoldError } };
       }
       // `full:true` reaches the driver's /state as {"full":true}; the
@@ -525,6 +548,7 @@ export function registerIos(mobile: MobileSession): void {
         iosIndexedTargets = new Map();
         iosLastTree = "";
         iosLastAreas = undefined;
+        resetIosKeyboardState();
         const disconnect = result.status === 404 ? mobile.phoneOffline : undefined;
         const message = disconnect?.message ?? result.error_message;
         return {
@@ -538,6 +562,7 @@ export function registerIos(mobile: MobileSession): void {
         iosIndexedTargets = new Map();
         iosLastTree = "";
         iosLastAreas = undefined;
+        resetIosKeyboardState();
         const raw = result.capture === undefined
           ? "(bridge reply carried no capture payload)"
           : JSON.stringify(result.capture, null, 2);
@@ -582,8 +607,12 @@ export function registerIos(mobile: MobileSession): void {
         indexed_elements: iosIndexedTargets.size,
       };
       if (requireTree && !indexedTree.trim()) {
+        resetIosKeyboardState();
         return { ok: false, text: "iOS /state returned a blank tree", details: { error: true, error_message: "blank tree" } };
       }
+      const rawKbVisible = (state.phone_state as { keyboardVisible?: unknown } | undefined)?.keyboardVisible;
+      iosLastKeyboardVisible = typeof rawKbVisible === "boolean" ? rawKbVisible : null;
+      iosLastTreeMutationSeq = mobile.deviceMutationSeq;
       const frame = (body: string) => `iOS UI state:\n${JSON.stringify(context, null, 2)}\n\n<accessibility_tree>\n${body}\n</accessibility_tree>`;
       noteScreen(frame(indexedTree));
       noteScreenRead(indexedTree);
@@ -639,6 +668,13 @@ export function registerIos(mobile: MobileSession): void {
       };
     }
 
+    /**
+     * Fall back to a screenshot read on AX timeout.
+     * @param state Failed UI state capture result.
+     * @param signal Optional abort signal.
+     * @param opts Screenshot reader freshness flags.
+     * @returns ScreenView on fallback success, or null.
+     */
     async function iosAxTimeoutScreenFallback(
       state: Extract<IosStateResult, { ok: false }>,
       signal?: AbortSignal,
@@ -691,6 +727,7 @@ export function registerIos(mobile: MobileSession): void {
         iosOcrFallbackEls = [];
         iosLastTree = view.text;
         iosLastAreas = undefined;
+        resetIosKeyboardState();
         mobile.noteAnalyticsSignal?.({ kind: "visual_fallback", fallback: "ios_ax_timeout" });
         console.info(`[screen] ${JSON.stringify({ session_id: config.session_id, read: "ios_ax_timeout_fallback", elements: view.els.length })}`);
         return view;
@@ -743,6 +780,14 @@ export function registerIos(mobile: MobileSession): void {
         { error: true, index, valid_indices: valid },
       );
     };
+    /**
+     * Capture post-action iOS state for tool replies.
+     * @param text Base tool confirmation text.
+     * @param details Base tool result details payload.
+     * @param captureField Caller capture option input.
+     * @param signal Optional abort signal.
+     * @returns ToolReply with optional captured state.
+     */
     async function iosActionCapture(
       text: string,
       details: Record<string, unknown>,
@@ -778,6 +823,7 @@ export function registerIos(mobile: MobileSession): void {
             iosOcrFallbackEls = [];
             iosLastTree = screenText;
             iosLastAreas = undefined;
+            resetIosKeyboardState();
             outText += `\n\n${screenText}`;
             outDetails = { ...outDetails, capture: { source: "screenshot", element_count: v.els.length, ...(adopted ? { seq: adopted.seq } : {}), ms: v.ms } };
           } catch (e) {
@@ -964,6 +1010,21 @@ export function registerIos(mobile: MobileSession): void {
       iosHidKeys: (signal) => iosTakesHidKeys(signal),
       canStopApp: true,
       a11yEngine: false,
+      /**
+       * Compute the active iOS keyboard guard rect.
+       * @param screen Current screen read, if any.
+       * @returns Active KeyboardGuard or undefined.
+       */
+      keyboardGuard: (screen) => {
+        if (screen?.source === "screen") return undefined;
+        const fallbackTree = iosLastTreeMutationSeq >= 0 ? iosLastTree : "";
+        const tree = screen?.tree ?? fallbackTree;
+        const size = screen?.size ?? iosKnownBounds();
+        const kbVisible = (!screen ? iosLastTreeMutationSeq >= 0 : screen.tree === iosLastTree)
+          ? iosLastKeyboardVisible
+          : null;
+        return iosKeyboardGuard(tree, size, kbVisible);
+      },
       mayContinue: () => !screenshotsBlocked(),
       haltOnInterruption: () => config.halt_on_interruption,
       unlabeledLocate: "crop",
@@ -987,6 +1048,12 @@ export function registerIos(mobile: MobileSession): void {
           if (left > 0) await sleepWithAbort(left, signal);
         }
       },
+      /**
+       * Read the current iOS screen for InteractEngine.
+       * @param options Read mode and projection flags.
+       * @param signal Optional abort signal.
+       * @returns Normalized InteractScreenInput.
+       */
       readScreen: async ({ fresh, afterAction, raw, observational, projection }, signal): Promise<InteractScreenInput<DeviceElement>> => {
         if (byokScreen) throw new Error(BYOK_SCREEN_UNREAD);
         const reader = await screenReaderFor(signal);
@@ -1001,6 +1068,7 @@ export function registerIos(mobile: MobileSession): void {
           iosOcrFallbackEls = [];
           iosLastTree = v.text;
           iosLastAreas = undefined;
+          resetIosKeyboardState();
           return {
             text: v.text,
             tree: v.text,
@@ -1060,6 +1128,12 @@ export function registerIos(mobile: MobileSession): void {
           details: st.details,
         };
       },
+      /**
+       * Dispatch an InteractEngine verb to iOS driver.
+       * @param req Action verb, params, and element metadata.
+       * @param signal Optional abort signal.
+       * @returns Dispatch outcome and optional capture.
+       */
       dispatch: async (req: InteractDispatchRequest, signal): Promise<InteractDispatchOutcome<DeviceElement>> => {
         if (req.reply && req.raw && mobile.iosMap) {
           const r = await mobile.iosMap.walk(req.verb, req.params, signal, req.sendGateSkip);
@@ -1214,6 +1288,7 @@ export function registerIos(mobile: MobileSession): void {
         }
         if (req.verb === "open_app" || req.verb === "kill") {
           iosLastTap = undefined;
+          resetIosKeyboardState();
           const app = String(req.params.bundle_identifier ?? "");
           if (!(req.raw && !req.capture) && !iosBundleRe.test(app)) {
             return { ok: false, error: `${req.verb}: invalid iOS bundle identifier '${app}'.` };
@@ -1225,6 +1300,7 @@ export function registerIos(mobile: MobileSession): void {
           return shellDispatchOutcome(r);
         }
         iosLastTap = undefined;
+        if (req.verb === "key" && req.params.key === "home") resetIosKeyboardState();
         const isRawHome = req.raw && !req.capture && req.verb === "key" && req.params.key === "home";
         const r = await dispatchTypedVerb(req.verb, req.params, signal, {
           ...(isRawHome ? { skipPostDelay: true } : { deferPostDelay: true }),
@@ -1553,6 +1629,13 @@ export function registerIos(mobile: MobileSession): void {
         capture: CaptureField,
         progress: ProgressField,
       }),
+      /**
+       * Terminate an iOS app by bundle identifier.
+       * @param _toolCallId Tool call identifier.
+       * @param params Tool arguments with app bundle id.
+       * @param signal Optional abort signal.
+       * @returns Tool execution result.
+       */
       async execute(_toolCallId, params, signal) {
         const { app, capture, progress } = params as {
           app: string; capture?: unknown; progress: ProgressFieldInput;
@@ -1564,6 +1647,7 @@ export function registerIos(mobile: MobileSession): void {
         const wireParams = { bundle_identifier: app };
         const result = await dispatchTypedVerb("kill", wireParams, signal);
         iosLastTap = undefined;
+        resetIosKeyboardState();
         if (!result.ok) {
           return {
             content: [{ type: "text" as const, text: `kill failed: ${result.error_message}` }],
@@ -1646,6 +1730,15 @@ export function registerIos(mobile: MobileSession): void {
       };
     }
 
+    /**
+     * Check typed text via screenshot reader fallback.
+     * @param screenReader Active screenshot reader.
+     * @param typed Text sent to the device.
+     * @param appended Whether typing appended to existing text.
+     * @param frame Optional target field frame.
+     * @param signal Optional abort signal.
+     * @returns Mismatch check result and screenshot state.
+     */
     async function iosScreenTypedMismatch(
       screenReader: ScreenReader,
       typed: string,
@@ -1674,6 +1767,7 @@ export function registerIos(mobile: MobileSession): void {
       iosOcrFallbackEls = [];
       iosLastTree = view.text;
       iosLastAreas = undefined;
+      resetIosKeyboardState();
       const state: IosStateResult = {
         ok: true,
         text: view.text,

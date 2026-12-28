@@ -6,6 +6,7 @@
 - `phone_open({app})` takes a bundle identifier such as `com.apple.Preferences`; `list_apps` gives every installed one.
 - `phone_back({})` taps the screen's own Back button, else makes the left-edge back gesture.
 - A row under the bottom search bar can't be tapped: the bar takes the touch. Scroll the row well clear first, or search for its name.
+- A field covered by the keyboard can't be tapped directly: dismiss the keyboard or scroll above it before filling lower fields.
 - There is no hardware Enter key: `phone_press({key: "Enter"})` or `"Search"` presses the keyboard's return key. Other keys don't exist here.
 - Set a picker wheel (alarm, timer, date) with `set_value({x, y, value})`, x and y inside the wheel's `box`, one call per wheel; never swipe a wheel.
 - `install_app` is Android-only. Empty a field with `phone_type({selector, text: ""})`.

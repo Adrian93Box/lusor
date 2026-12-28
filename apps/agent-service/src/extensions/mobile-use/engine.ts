@@ -33,6 +33,11 @@ export function resolveCrawlPageApp(
   return { app, gate: !!app };
 }
 
+/**
+ * Register the shared interact engine on a session.
+ * @param mobile Active mobile session state.
+ * @returns Registered interact engine helpers.
+ */
 export function registerEngine(mobile: MobileSession) {
   const {
     config, readPolicy, deviceProfile, a11yEngine, screenshotsBlocked, sleepWithAbort, launching,
@@ -61,7 +66,12 @@ export function registerEngine(mobile: MobileSession) {
     size: () => mobile.activeTransport?.size?.() ?? null,
     backButton: (screen) => mobile.activeTransport?.backButton?.(screen) ?? null,
     ...(config.platform === "ios" ? { iosHidKeys: (signal?: AbortSignal) => requireTransport().iosHidKeys!(signal) } : {}),
-    ...(config.platform === "android" ? { keyboardGuard: (screen) => requireTransport().keyboardGuard!(screen) } : {}),
+    /**
+     * Forward active transport keyboard guard bounds.
+     * @param screen Current screen read, if any.
+     * @returns Active keyboard guard or undefined.
+     */
+    keyboardGuard: (screen) => mobile.activeTransport?.keyboardGuard?.(screen),
     externalSeq: {
       get: () => mobile.deviceMutationSeq,
       bump: () => {

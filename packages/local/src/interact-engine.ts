@@ -1686,13 +1686,19 @@ export class InteractEngine<E extends InteractElement = InteractElement> {
     });
   }
 
+  /**
+   * Plan and dispatch a guarded scroll gesture.
+   * @param input Scroll direction and capture options.
+   * @param signal Optional abort signal.
+   * @returns Action result for the scroll swipe.
+   */
   async scroll(input: InteractScrollInput, signal?: AbortSignal): Promise<InteractActionResult<E>> {
     const sig = mergeSignals(input.signal, signal);
     throwIfAborted(sig, "scroll");
     const { profile, scroll, size, slowDrag } = await this.planScroll(input.direction, input, sig);
     this.pageInterruptions.closed = 0;
     let params: Record<string, unknown> = { ...scroll.params };
-    if (profile.platform === "android" && this.transport.keyboardGuard) {
+    if (this.transport.keyboardGuard) {
       const guard = this.transport.keyboardGuard(this.currentRead);
       params = swipeOffKeyboard(params as SwipeLine & Record<string, unknown>, size, guard);
     }

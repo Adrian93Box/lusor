@@ -68,8 +68,141 @@ export type SwipeLine = { startX: number; startY: number; endX: number; endY: nu
 
 const KEYBOARD_MARGIN = 16, LEAST_TRAVEL = 80, TOP_SHARE = 0.14, FIELD_ROOM = 160, LEAST_MS = 120, CATCH_BACK_SHARE = 0.25;
 
-/** `swipe` moved above the keyboard: a vertical swipe touching it keeps the most travel that fits between the top of the
- *  screen's content (below a focused field) and the keyboard, with a shorter swipe's duration and catch-back scaled to it. */
+const IOS_LINE_RE =
+  /^(?:\[\d+\] )?(\s*)(?:XCUIElementType)?([A-Za-z]+)(?:,\s*\{\{\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\}\s*,\s*\{\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\}\})?(.*)$/;
+const IOS_EDITABLE_KIND_RE = /^(?:TextField|SecureTextField|SearchField|TextView)$/;
+const IOS_STATE_TAIL_RE = /(?:, (?:Selected|Disabled|Keyboard Focused|Focused))+$/;
+const IOS_MIN_KEYS = 4;
+const IOS_KEY_MIN_TOP_SHARE = 0.35;
+const IOS_KEY_BOTTOM_SHARE = 0.78;
+const IOS_KEYBOARD_BOTTOM_SHARE = 0.85;
+const IOS_KEYBOARD_MAX_HEIGHT_SHARE = 0.62;
+const IOS_KEYBOARD_MIN_WIDTH_SHARE = 0.50;
+const IOS_DOCKED_WIDTH_SHARE = 0.80;
+const IOS_SUGGESTION_BAR_PT = 48;
+const IOS_TOOLBAR_ATTACH_GAP_PT = 64;
+const IOS_TOOLBAR_MAX_HEIGHT_PT = 80;
+const IOS_TOP_CHROME_SHARE = 0.25;
+
+/**
+ * Extract the iOS keyboard rect from an a11y tree.
+ * @param tree The iOS accessibility tree text (indexed or raw).
+ * @param size The screen bounds in iOS points.
+ * @returns The keyboard bounding rect, or undefined if absent.
+ */
+export function iosKeyboardRect(tree: string, size: ScreenSize | undefined): ScrollRect | undefined {
+  if (!size || size.width <= 0 || size.height <= 0 || !tree) return undefined;
+  const { width: W, height: H } = size;
+  let kb: ScrollRect | undefined;
+  let keyUnion: ScrollRect | undefined;
+  let keyCount = 0;
+  const toolbars: ScrollRect[] = [];
+
+  for (const rawLine of tree.split("\n")) {
+    const m = IOS_LINE_RE.exec(rawLine);
+    if (!m || m[3] === undefined) continue;
+    const cls = m[2]!;
+    const x = Number(m[3]), y = Number(m[4]), w = Number(m[5]), h = Number(m[6]);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) continue;
+    const rect: ScrollRect = { left: x, top: y, right: x + w, bottom: y + h };
+    if (cls === "Keyboard") {
+      if (rect.bottom >= H * IOS_KEYBOARD_BOTTOM_SHARE && h < H * IOS_KEYBOARD_MAX_HEIGHT_SHARE && w >= W * IOS_KEYBOARD_MIN_WIDTH_SHARE) {
+        kb = kb
+          ? { left: Math.min(kb.left, rect.left), top: Math.min(kb.top, rect.top), right: Math.max(kb.right, rect.right), bottom: Math.max(kb.bottom, rect.bottom) }
+          : rect;
+      }
+    } else if (cls === "Key") {
+      if (rect.top >= H * IOS_KEY_MIN_TOP_SHARE && rect.bottom <= H + 8) {
+        keyCount += 1;
+        keyUnion = keyUnion
+          ? { left: Math.min(keyUnion.left, rect.left), top: Math.min(keyUnion.top, rect.top), right: Math.max(keyUnion.right, rect.right), bottom: Math.max(keyUnion.bottom, rect.bottom) }
+          : rect;
+      }
+    } else if (cls === "Toolbar") {
+      if (rect.top >= H * IOS_TOP_CHROME_SHARE && rect.bottom <= H && h <= IOS_TOOLBAR_MAX_HEIGHT_PT) {
+        toolbars.push(rect);
+      }
+    }
+  }
+
+  let rect: ScrollRect | undefined;
+  if (kb) {
+    rect = keyUnion && keyCount >= IOS_MIN_KEYS
+      ? { left: Math.min(kb.left, keyUnion.left), top: Math.min(kb.top, keyUnion.top), right: Math.max(kb.right, keyUnion.right), bottom: Math.max(kb.bottom, keyUnion.bottom) }
+      : { ...kb };
+    if (rect.right - rect.left >= W * IOS_DOCKED_WIDTH_SHARE && rect.bottom >= H * IOS_KEY_BOTTOM_SHARE) {
+      rect = { left: 0, top: rect.top, right: W, bottom: Math.max(rect.bottom, H) };
+    }
+  } else if (keyUnion && keyCount >= IOS_MIN_KEYS && keyUnion.bottom >= H * IOS_KEY_BOTTOM_SHARE) {
+    const top = Math.max(Math.round(H * IOS_TOP_CHROME_SHARE), Math.round(keyUnion.top - IOS_SUGGESTION_BAR_PT));
+    const bottom = Math.max(keyUnion.bottom, H);
+    if (bottom - top < H * IOS_KEYBOARD_MAX_HEIGHT_SHARE) {
+      rect = { left: 0, top, right: W, bottom };
+    }
+  }
+
+  if (!rect) return undefined;
+  for (const tb of toolbars) {
+    if (tb.bottom >= rect.top - 8 && tb.bottom <= rect.top + IOS_TOOLBAR_ATTACH_GAP_PT) {
+      const nextTop = Math.min(rect.top, tb.top);
+      if (rect.bottom - nextTop < H * IOS_KEYBOARD_MAX_HEIGHT_SHARE) {
+        rect = { ...rect, top: nextTop };
+      }
+    }
+  }
+  return rect;
+}
+
+/**
+ * Return bottom Y of the focused iOS text input.
+ * @param tree The iOS accessibility tree text.
+ * @returns Maximum bottom Y in points, or undefined if none.
+ */
+export function iosFocusedEditableBottom(tree: string): number | undefined {
+  if (!tree) return undefined;
+  let bottom: number | undefined;
+  for (const rawLine of tree.split("\n")) {
+    const m = IOS_LINE_RE.exec(rawLine);
+    if (!m || m[3] === undefined) continue;
+    if (!IOS_EDITABLE_KIND_RE.test(m[2]!)) continue;
+    const tail = IOS_STATE_TAIL_RE.exec((m[7] ?? "").trim())?.[0] ?? "";
+    if (!tail.includes("Focused")) continue;
+    const y = Number(m[4]), h = Number(m[6]);
+    if (!Number.isFinite(y) || !Number.isFinite(h) || h <= 0) continue;
+    bottom = Math.max(bottom ?? y + h, y + h);
+  }
+  return bottom;
+}
+
+/**
+ * Build a KeyboardGuard for an iOS screen tree.
+ * @param tree The iOS accessibility tree text.
+ * @param size The screen bounds in iOS points.
+ * @param keyboardVisible Driver phone_state.keyboardVisible flag or null.
+ * @returns The active KeyboardGuard, or undefined when hidden.
+ */
+export function iosKeyboardGuard(
+  tree: string,
+  size: ScreenSize | undefined,
+  keyboardVisible: boolean | null,
+): KeyboardGuard | undefined {
+  const focusedBottom = iosFocusedEditableBottom(tree);
+  const exact = iosKeyboardRect(tree, size);
+  if (exact) return { rect: exact, focusedBottom };
+  if (!size || size.width <= 0 || size.height <= 0 || keyboardVisible !== true) return undefined;
+  return {
+    rect: { left: 0, top: Math.round(size.height * INFERRED_KEYBOARD_TOP), right: size.width, bottom: size.height },
+    focusedBottom,
+  };
+}
+
+/**
+ * Move a swipe clear of the active keyboard.
+ * @param swipe Planned swipe parameters to adjust.
+ * @param size Screen dimensions in tap units.
+ * @param guard Active keyboard guard, if any.
+ * @returns The adjusted swipe staying above the keyboard.
+ */
 export function swipeOffKeyboard<S extends SwipeLine>(swipe: S, size: ScreenSize | undefined, guard: KeyboardGuard | undefined): S {
   if (!guard || !size) return swipe;
   const { rect: kb, focusedBottom } = guard;
