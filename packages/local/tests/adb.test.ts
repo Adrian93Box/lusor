@@ -872,6 +872,18 @@ describe("AdbDriver Unicode/Hangul typing and ClipHelper fallback", () => {
     ]);
   });
 
+  test("keeps long ASCII type with secret: true strictly on adb shell input text without touching clipboard", async () => {
+    const { driver: stub, readCalls } = makeAdbStub("adb-ascii-long-secret-flag", "exit 0");
+    const secretText = "super-long-ascii-secret-password-over-24-chars";
+    expect(await stub.dispatch({ verb: "type", params: { text: secretText, secret: true } })).toMatchObject({
+      answered: true,
+      reply: { ok: true },
+    });
+    expect(readCalls()).toEqual([
+      ["-s", "emulator-5554", "shell", "input", "text", "super\\-long\\-ascii\\-secret\\-password\\-over\\-24\\-chars"],
+    ]);
+  });
+
   test("falls back cleanly to input text when clipboard paste fails on long pure-ASCII lines", async () => {
     const { driver: stub, readCalls } = makeAdbStub(
       "adb-ascii-clip-fallback",
@@ -1051,6 +1063,17 @@ describe("AdbDriver Unicode/Hangul typing and ClipHelper fallback", () => {
       c[2] === "shell" && c[3] === `CLASSPATH='${expectedDexPath}' app_process / ${CLIP_HELPER_CLASS} set ''`,
     );
     expect(clearIdx).toBeGreaterThan(pasteIdx);
+  });
+
+  test("type verb with secret: true uses set-secret-file and clears clipboard like type_secret", async () => {
+    const { driver: stub, readCalls } = makeAdbStub("adb-type-secret-flag", "exit 0");
+    const out = await stub.dispatch({ verb: "type", params: { text: "비밀번호", secret: true } });
+    expect(out).toMatchObject({ answered: true, reply: { ok: true } });
+    const all = readCalls();
+    expect(all.some((c) => c[2] === "shell" && c[3]?.includes(`${CLIP_HELPER_CLASS} set-secret-file `))).toBe(true);
+    expect(
+      all.some((c) => c[2] === "shell" && c[3] === `CLASSPATH='${expectedDexPath}' app_process / ${CLIP_HELPER_CLASS} set ''`),
+    ).toBe(true);
   });
 
   test("type_secret does not push secret bytes when remote umask 077 pre-create fails, and still cleans up", async () => {
